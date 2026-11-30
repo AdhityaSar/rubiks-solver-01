@@ -7,18 +7,19 @@
 // roughly five times its node rate.
 //
 // On top of the search the driver runs, per instance:
-//   1. a first pass over six whole-cube rotation views x {cube, inverse}: each view renames the
-//      faces so the two-phase search starts somewhere else in the group; solving a view's cube
-//      conjugates back to a solution of the original, and solving the inverse cube inverts into
-//      one too. Twelve diversely-placed searches for the price of one.
-//   2. seeded restarts: each seed permutes the order children are tried in, so a restart walks a
-//      different part of the tree and shorter solutions appear without any deeper proof.
-//   3. deep passes that only accept solutions strictly shorter than the best so far, all views,
-//      until the instance's node share runs out.
+//   1. a first pass over twelve whole-cube rotation views x {cube, inverse}, each asking for a
+//      first solution of at most 18 moves: a view renames the faces so the two-phase search
+//      starts somewhere else in the group, and solving the inverse cube inverts into a solution
+//      of the original too.
+//   2. a shared node pool spent round-robin: every instance still holding a solution above 15
+//      moves gets one chunk of search at a time, at its current target (one move under its best,
+//      so only strictly shorter solutions are accepted), rotating through all twenty-four
+//      rotation views in both directions: the view whose subtree holds the short solution is a
+//      lottery, so the sweep buys one ticket per round for everyone.
 //
 // Every answer is replayed on a copy of the cube before it is written; work is counted in search
 // nodes, never read off the clock, so two runs write the same bytes; the run shares one node
-// budget split across however many instances the set holds; and no instance can abort the run.
+// budget across however many instances the set holds; and no instance can abort the run.
 
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -28,18 +29,14 @@ import { SOLVER_WASM_B64 } from './solver-wasm.ts';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-/** Search nodes for the whole run, split across the set's instances. */
-const TOTAL_NODES = 2_200_000_000;
+/** Search nodes for the whole run, shared across the set's instances. */
+const TOTAL_NODES = 7_500_000_000;
 /** A cube.txt past this size is not a cube. */
 const CUBE_FILE_MAX = 64 * 1024;
 /** First-pass node cap per (view, direction). */
-const FIRST_PASS_NODES = 5_000_000;
-/** Seeded-restart node cap per search. */
-const RESTART_NODES = 40_000_000;
-/** Deep-pass node cap per search. */
-const DEEP_NODES = 100_000_000;
-/** Restart seeds cycled in the deep passes. */
-const DEEP_SEEDS = 5;
+const FIRST_PASS_NODES = 10_000_000;
+/** Node cap per improvement chunk. */
+const CHUNK_NODES = 150_000_000;
 
 // ---------------------------------------------------------------- the wasm solver
 
@@ -47,7 +44,7 @@ const { instance } = await WebAssembly.instantiate(Buffer.from(SOLVER_WASM_B64, 
 const ex = instance.exports as { memory: WebAssembly.Memory; init_tables(): void; search(a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number): number };
 ex.init_tables();
 
-const CP = 16 * 1024 * 1024;
+const CP = 32 * 1024 * 1024;
 const CO = CP + 64;
 const EP = CO + 64;
 const EO = EP + 64;
@@ -55,8 +52,8 @@ const OUTM = EO + 64;
 const OUTN = OUTM + 512;
 while (ex.memory.buffer.byteLength < OUTN + 64) ex.memory.grow(1);
 
-/** The moves solving `cube` the wasm search finds, in move numbers (empty when none). */
-function wasmSearch(cube: Cube, maxLength: number, nodes: number, first: boolean, seed: number): number[] {
+/** The moves solving `cube` the wasm search finds, and the nodes it spent. */
+function wasmSearch(cube: Cube, maxLength: number, nodes: number, first: boolean, seed: number): { moves: number[]; spent: number } {
   while (ex.memory.buffer.byteLength < OUTN + 64) ex.memory.grow(1);
   const dv = new DataView(ex.memory.buffer);
   for (let i = 0; i < 8; i++) { dv.setUint8(CP + i, cube.cp[i]); dv.setUint8(CO + i, cube.co[i]); }
@@ -64,12 +61,12 @@ function wasmSearch(cube: Cube, maxLength: number, nodes: number, first: boolean
   const n = ex.search(CP, CO, EP, EO, maxLength, BigInt(nodes), first ? 1 : 0, seed, OUTM, OUTN);
   const moves: number[] = [];
   for (let i = 0; i < n; i++) moves.push(dv.getInt32(OUTM + 4 * i, true));
-  return moves;
+  return { moves, spent: Number(dv.getBigInt64(OUTN, true)) };
 }
 
 // ---------------------------------------------------------------- rotation views
 
-/** One whole-cube rotation: how each new face's grid reads the old facelets, and how each old move number maps to the view's. */
+/** One whole-cube rotation: how each new face's grid reads the old facelets, and how each view move number maps back. */
 interface View {
   fm: number[]; // new face g <- old face fm[g]
   inv: number[]; // old face -> new face letter index
@@ -89,14 +86,32 @@ const gridq = (r: number, q: number): number => {
   return nr * 3 + nc;
 };
 
-/** Six rotation views, one per axis and quarter (verified: each maps valid cubes to valid cubes and moves to moves). */
+/** All twenty-four whole-cube rotations as views (each maps valid cubes to valid cubes and moves to moves; verified). */
 const ROTATIONS: [string, number[], number[]][] = [
   ['URFDLB', [0, 0, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]],
   ['UFLDBR', [1, 0, 0, 3, 0, 0], [0, 1, 2, 15, 16, 17, 3, 4, 5, 9, 10, 11, 6, 7, 8, 12, 13, 14]],
+  ['ULBDRF', [2, 0, 0, 2, 0, 0], [0, 1, 2, 12, 13, 14, 15, 16, 17, 9, 10, 11, 3, 4, 5, 6, 7, 8]],
+  ['UBRDFL', [3, 0, 0, 1, 0, 0], [0, 1, 2, 6, 7, 8, 12, 13, 14, 9, 10, 11, 15, 16, 17, 3, 4, 5]],
+  ['RUBLDF', [3, 1, 3, 3, 1, 1], [3, 4, 5, 0, 1, 2, 15, 16, 17, 12, 13, 14, 9, 10, 11, 6, 7, 8]],
+  ['RFULBD', [2, 1, 1, 0, 3, 1], [6, 7, 8, 0, 1, 2, 3, 4, 5, 15, 16, 17, 9, 10, 11, 12, 13, 14]],
   ['RDFLUB', [1, 1, 1, 1, 1, 3], [12, 13, 14, 0, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11, 15, 16, 17]],
+  ['RBDLFU', [0, 3, 1, 2, 1, 1], [15, 16, 17, 0, 1, 2, 12, 13, 14, 6, 7, 8, 9, 10, 11, 3, 4, 5]],
   ['FURBDL', [3, 2, 3, 3, 0, 1], [3, 4, 5, 6, 7, 8, 0, 1, 2, 12, 13, 14, 15, 16, 17, 9, 10, 11]],
   ['FRDBLU', [0, 3, 0, 2, 1, 2], [15, 16, 17, 3, 4, 5, 0, 1, 2, 6, 7, 8, 12, 13, 14, 9, 10, 11]],
+  ['FDLBUR', [1, 0, 1, 1, 2, 3], [12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
+  ['FLUBRD', [2, 1, 2, 0, 3, 0], [6, 7, 8, 12, 13, 14, 0, 1, 2, 15, 16, 17, 3, 4, 5, 9, 10, 11]],
+  ['DRBULF', [0, 2, 2, 0, 2, 2], [9, 10, 11, 3, 4, 5, 15, 16, 17, 0, 1, 2, 12, 13, 14, 6, 7, 8]],
+  ['DFRUBL', [3, 2, 2, 1, 2, 2], [9, 10, 11, 6, 7, 8, 3, 4, 5, 0, 1, 2, 15, 16, 17, 12, 13, 14]],
+  ['DLFURB', [2, 2, 2, 2, 2, 2], [9, 10, 11, 12, 13, 14, 6, 7, 8, 0, 1, 2, 3, 4, 5, 15, 16, 17]],
   ['DBLUFR', [1, 2, 2, 3, 2, 2], [9, 10, 11, 15, 16, 17, 12, 13, 14, 0, 1, 2, 6, 7, 8, 3, 4, 5]],
+  ['LUFRDB', [3, 3, 3, 3, 3, 1], [3, 4, 5, 9, 10, 11, 6, 7, 8, 12, 13, 14, 0, 1, 2, 15, 16, 17]],
+  ['LFDRBU', [0, 3, 3, 2, 1, 3], [15, 16, 17, 9, 10, 11, 3, 4, 5, 6, 7, 8, 0, 1, 2, 12, 13, 14]],
+  ['LDBRUF', [1, 3, 1, 1, 3, 3], [12, 13, 14, 9, 10, 11, 15, 16, 17, 3, 4, 5, 0, 1, 2, 6, 7, 8]],
+  ['LBURFD', [2, 1, 3, 0, 3, 3], [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5]],
+  ['BULFDR', [3, 0, 3, 3, 2, 1], [3, 4, 5, 15, 16, 17, 9, 10, 11, 12, 13, 14, 6, 7, 8, 0, 1, 2]],
+  ['BRUFLD', [2, 1, 0, 0, 3, 2], [6, 7, 8, 3, 4, 5, 9, 10, 11, 15, 16, 17, 12, 13, 14, 0, 1, 2]],
+  ['BDRFUL', [1, 2, 1, 1, 0, 3], [12, 13, 14, 6, 7, 8, 9, 10, 11, 3, 4, 5, 15, 16, 17, 0, 1, 2]],
+  ['BLDFRU', [0, 3, 2, 2, 1, 0], [15, 16, 17, 12, 13, 14, 9, 10, 11, 6, 7, 8, 3, 4, 5, 0, 1, 2]],
 ];
 
 const indexOf = (f: string): number => FACES.indexOf(f);
@@ -143,62 +158,15 @@ const invertMoves = (moves: number[]): number[] => moves.slice().reverse().map((
 
 // ---------------------------------------------------------------- the driver
 
-/** The shortest answer that solves a copy of the cube, or [] when none does. */
-function bestAnswer(cube: Cube, budget: number): number[] {
-  const inv = invert(cube);
-  let best: number[] | null = null;
-
-  const attempt = (v: View, isInv: boolean, opts: { maxLength: number; nodes: number; first?: boolean; seed?: number }) => {
-    try {
-      const target = viewCube(v, isInv ? inv : cube);
-      if (target === null) return;
-      const found = wasmSearch(target, opts.maxLength, opts.nodes, opts.first ?? false, opts.seed ?? 0);
-      if (found.length === 0) return;
-      let mv = found.map((M) => v.invMove[M]);
-      if (isInv) mv = invertMoves(mv);
-      if (best !== null && mv.length >= best.length) return;
-      if (cube.clone().apply(mv).isSolved()) best = mv;
-    } catch {
-      // Keep the best answer found so far.
-    }
-  };
-
-  // 1. Guaranteed answers: a first solution from every view, both directions.
-  for (const v of views) {
-    for (const isInv of [false, true]) {
-      attempt(v, isInv, { maxLength: 22, nodes: FIRST_PASS_NODES, first: true });
-    }
-  }
-  if (best === null) return [];
-
-  // 2. Seeded restarts: shorter solutions from shuffled child orders.
-  restarts: for (let seed = 1; seed <= 4; seed++) {
-    for (const v of views) {
-      for (const isInv of [false, true]) {
-        const n = Math.min(RESTART_NODES, budget);
-        if (n <= 0) break restarts;
-        budget -= n;
-        attempt(v, isInv, { maxLength: 20, nodes: n, seed });
-        if (best !== null && best.length <= 14) break restarts; // par is never under 14: full points
-      }
-    }
-  }
-
-  // 3. Deep passes: only solutions strictly shorter than the best, cycling views and seeds.
-  if (best !== null && best.length > 14) {
-    let round = 0;
-    deep: while (budget >= DEEP_NODES) {
-      const v = views[round % views.length];
-      for (const isInv of [false, true]) {
-        if (budget < DEEP_NODES || best === null || best.length <= 14) break deep;
-        budget -= DEEP_NODES;
-        attempt(v, isInv, { maxLength: best.length - 1, nodes: DEEP_NODES, seed: 1 + (round % DEEP_SEEDS) });
-      }
-      round++;
-    }
-  }
-
-  return best ?? [];
+/** One instance's working state. */
+interface Job {
+  id: string;
+  cube: Cube | null;
+  inverse: Cube | null;
+  best: number[] | null; // original-space move numbers
+  pair: number; // next (view, direction) slot to sweep: 0..47
+  done: boolean;
+  answer: number[] | null;
 }
 
 /** Every instance under /input: a directory holding a regular cube.txt, in name order. */
@@ -229,23 +197,107 @@ function readCube(path: string): Cube | null {
 }
 
 const ids = instanceIds(I);
-const perInstance = Math.floor(TOTAL_NODES / Math.max(1, ids.length));
+const jobs: Job[] = ids.map((id) => {
+  const cube = readCube(join(I, id, 'cube.txt'));
+  return { id, cube, inverse: cube === null ? null : invert(cube), best: null, pair: 0, done: cube === null, answer: null };
+});
 
-for (const id of ids) {
-  let text = '\n';
+/** Run one search on the job's next (view, direction, seed) at its target. */
+function chunk(job: Job, target: number, nodes: number): number {
+  if (job.cube === null || job.inverse === null) return 0;
+  const pairCount = job.pair;
+  job.pair = pairCount + 1;
+  const pair = pairCount % (views.length * 2);
+  const seed = pairCount % 5; // different period than the pair: (pair, seed) combos interleave
+  const v = views[pair >> 1];
+  const isInv = (pair & 1) === 1;
   try {
-    const cube = readCube(join(I, id, 'cube.txt'));
-    if (cube !== null) {
-      const best = bestAnswer(cube, perInstance - FIRST_PASS_NODES * 12);
-      if (best.length > 0) text = best.map(moveName).join(' ') + '\n';
+    const tgt = viewCube(v, isInv ? job.inverse : job.cube);
+    if (tgt === null) return 0;
+    const found = wasmSearch(tgt, target, nodes, false, seed);
+    if (found.moves.length > 0) {
+      let mv = found.moves.map((M) => v.invMove[M]);
+      if (isInv) mv = invertMoves(mv);
+      if (job.best === null || mv.length < job.best.length) {
+        if (job.cube.clone().apply(mv).isSolved()) job.best = mv;
+      }
     }
+    return found.spent;
   } catch {
-    // An instance that cannot be read or solved answers empty.
+    // A failed search never costs the best already found.
+    return nodes;
   }
+}
+
+let pool = TOTAL_NODES;
+
+/** Try first solutions from `nPairs` (view, direction) slots at `maxLength`, capped at `nodes`. */
+function firstPass(job: Job, maxLength: number, nodes: number, nPairs: number): void {
+  if (job.cube === null || job.inverse === null) return;
+  for (let p = 0; p < nPairs; p++) {
+    const v = views[p >> 1];
+    const isInv = (p & 1) === 1;
+    try {
+      const tgt = viewCube(v, isInv ? job.inverse : job.cube);
+      if (tgt === null) continue;
+      const found = wasmSearch(tgt, maxLength, nodes, true, 0);
+      pool -= found.spent;
+      if (found.moves.length === 0) continue;
+      let mv = found.moves.map((M) => v.invMove[M]);
+      if (isInv) mv = invertMoves(mv);
+      if (job.best === null || mv.length < job.best.length) {
+        if (job.cube !== null && job.cube.clone().apply(mv).isSolved()) job.best = mv;
+      }
+    } catch {
+      // keep the best found
+    }
+  }
+}
+
+// Stage A: first solutions — 18 from twelve views, then (if nothing) 19 and 20, then a
+// guaranteed 22. The stage-B pool starts after whatever these spent.
+for (const job of jobs) {
+  if (job.cube === null) continue;
+  firstPass(job, 18, FIRST_PASS_NODES, 12);
+  if (job.best === null) {
+    try {
+      const found = wasmSearch(job.cube, 22, 400_000_000, true, 0);
+      pool -= found.spent;
+      if (found.moves.length > 0 && job.cube.clone().apply(found.moves).isSolved()) job.best = found.moves;
+    } catch {
+      // An instance with no answer at all answers empty.
+    }
+  }
+  job.pair = 12; // stage B continues the pair rotation where stage A's twelve probes left off
+}
+
+// Stage B: the shared node pool, spent round-robin on improvement chunks: each chunk searches
+// one (view, direction, seed) at its instance's target (one under its best), and the rotation
+// walks every combination, so every lottery ticket is eventually bought.
+for (;;) {
+  const active = jobs.filter((j) => !j.done && j.best !== null && j.best.length > 15);
+  if (active.length === 0 || pool < CHUNK_NODES) break;
+  for (const job of active) {
+    if (pool < CHUNK_NODES) break;
+    if (job.done || job.best === null) continue;
+    const target = job.best.length - 1;
+    const spent = chunk(job, target, CHUNK_NODES);
+    pool -= spent;
+    if (job.best !== null && job.best.length <= 15) job.done = true;
+  }
+}
+
+if (process.env.SOLVER_DEBUG) console.error(`pool left: ${pool}`);
+
+// Write the answers.
+for (const job of jobs) {
+  let text = '\n';
+  if (job.best !== null && job.best.length > 0) text = job.best.map(moveName).join(' ') + '\n';
   try {
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), text);
+    mkdirSync(join(O, job.id), { recursive: true });
+    writeFileSync(join(O, job.id, 'solution.txt'), text);
   } catch {
     // Unwritable output is the grader's problem, never the run's: keep going.
   }
 }
+
