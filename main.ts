@@ -1,4 +1,4 @@
-// A short-solution Rubik's Cube solver for make.fun's rubiks-cube-solver-01.
+﻿// A short-solution Rubik's Cube solver for make.fun's rubiks-cube-solver-01.
 //
 // The search is Herbert Kociemba's two-phase algorithm (MIT, derived from cubejs 1.3.2 by way of
 // the house baseline), ported to C (solver.c) and compiled to wasm32 (solver-wasm.ts carries the
@@ -30,7 +30,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole run, shared across the set's instances. */
-const TOTAL_NODES = 3_400_000_000;
+const TOTAL_NODES = 2_900_000_000;
 /** A cube.txt past this size is not a cube. */
 const CUBE_FILE_MAX = 64 * 1024;
 /** First-pass node cap per (view, direction). */
@@ -299,7 +299,7 @@ function firstPass(job: Job, maxLength: number, nodes: number, nPairs: number): 
   }
 }
 
-// Stage A: first solutions — 18 from twelve views, then (if nothing) 19 and 20, then a
+// Stage A: first solutions â€” 18 from twelve views, then (if nothing) 19 and 20, then a
 // guaranteed 22. The stage-B pool starts after whatever these spent.
 for (const job of jobs) {
   if (job.cube === null) continue;
@@ -355,4 +355,5 @@ for (const job of jobs) {
     // Unwritable output is the grader's problem, never the run's: keep going.
   }
 }
+
 
