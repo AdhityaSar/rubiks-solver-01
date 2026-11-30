@@ -208,7 +208,8 @@ interface Job {
   cube: Cube | null;
   inverse: Cube | null;
   best: number[] | null; // original-space move numbers
-  pair: number; // next (view, direction) slot to sweep: 0..47
+  pair: number; // next (view, direction) slot to sweep (counter; wraps over view x direction x seed)
+  fails: number; // consecutive chunks at one target without improvement
   done: boolean;
   answer: number[] | null;
 }
@@ -243,7 +244,7 @@ function readCube(path: string): Cube | null {
 const ids = instanceIds(I);
 const jobs: Job[] = ids.map((id) => {
   const cube = readCube(join(I, id, 'cube.txt'));
-  return { id, cube, inverse: cube === null ? null : invert(cube), best: null, pair: 0, done: cube === null, answer: null };
+  return { id, cube, inverse: cube === null ? null : invert(cube), best: null, pair: 0, fails: 0, done: cube === null, answer: null };
 });
 
 /** Run one search on the job's next (view, direction, seed) at its target. */
@@ -317,7 +318,10 @@ for (const job of jobs) {
 
 // Stage B: the shared node pool, spent round-robin on improvement chunks: each chunk searches
 // one (view, direction, seed) at its instance's target (one under its best), and the rotation
-// walks every combination, so every lottery ticket is eventually bought.
+// walks every combination, so every lottery ticket is eventually bought. An instance that has
+// failed BAIL_CHUNKS chunks at one target is likely at its optimum: it stops taking chunks and
+// leaves the pool to the others.
+const BAIL_CHUNKS = 10;
 for (;;) {
   const active = jobs.filter((j) => !j.done && j.best !== null && j.best.length > 15);
   if (active.length === 0 || pool < CHUNK_NODES) break;
@@ -325,8 +329,15 @@ for (;;) {
     if (pool < CHUNK_NODES) break;
     if (job.done || job.best === null) continue;
     const target = job.best.length - 1;
+    const before = job.best.length;
     const spent = chunk(job, target, CHUNK_NODES);
     pool -= spent;
+    if (job.best !== null && job.best.length < before) {
+      job.fails = 0;
+    } else {
+      job.fails++;
+      if (job.fails >= BAIL_CHUNKS) job.done = true;
+    }
     if (job.best !== null && job.best.length <= 15) job.done = true;
   }
 }
