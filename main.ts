@@ -30,7 +30,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole run, shared across the set's instances. */
-const TOTAL_NODES = 2_900_000_000;
+const TOTAL_NODES = 2_000_000_000;
 /** A cube.txt past this size is not a cube. */
 const CUBE_FILE_MAX = 64 * 1024;
 /** First-pass node cap per (view, direction). */
@@ -355,5 +355,7 @@ for (const job of jobs) {
     // Unwritable output is the grader's problem, never the run's: keep going.
   }
 }
+
+
 
 
