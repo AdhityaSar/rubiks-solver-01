@@ -71,6 +71,8 @@ static u16 T_urftodlf[N_URFTODLF * 18];
 static u16 T_urtodf[N_URTODF * 18];
 static u16 T_urtoul[N_URTOUL * 18];
 static u16 T_ubtodf[N_UBTODF * 18];
+/* Phase-1 slice transitions (slice -> slice after move m), precomputed from T_frtobr/24. */
+static u16 T_slice1[N_SLICE1 * 18];
 static i32 T_merge[336 * 336];
 static u8 P_sliceTwist[N_SLICE1 * N_TWIST];
 static u8 P_sliceFlip[N_SLICE1 * N_FLIP];
@@ -393,6 +395,12 @@ void init_tables(void) {
         build_pruning(N_SLICE2 * N_URFTODLF * N_PARITY, MOVES2, 10, next_sliceURFtoDLFParity, P_sliceURFtoDLFParity);
         build_pruning(N_SLICE2 * N_URTODF * N_PARITY, MOVES2, 10, next_sliceURtoDFParity, P_sliceURtoDFParity);
     }
+    /* Phase-1 slice transitions: T_slice1[slice][m] = slice after m. */
+    for (int s = 0; s < N_SLICE1; s++) {
+        for (int m = 0; m < 18; m++) {
+            T_slice1[s * 18 + m] = (u16)(T_frtobr[s * 24 * 18 + m] / 24);
+        }
+    }
     tables_ready = 1;
 }
 
@@ -510,7 +518,7 @@ static void phase1(int depth, int togo, int flip, int twist, int slice, int last
     for (int k = 0; k < n; k++) {
         int m = next[k];
         path_[depth] = m;
-        phase1(depth + 1, togo - 1, T_flip[flip * 18 + m], T_twist[twist * 18 + m], T_frtobr[slice * 24 * 18 + m] / 24, m / 3);
+        phase1(depth + 1, togo - 1, T_flip[flip * 18 + m], T_twist[twist * 18 + m], T_slice1[slice * 18 + m], m / 3);
         if (stop_) return;
     }
 }
