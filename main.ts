@@ -30,13 +30,13 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole run, shared across the set's instances. */
-const TOTAL_NODES = 4_000_000_000;
+const TOTAL_NODES = 3_200_000_000;
 /** A cube.txt past this size is not a cube. */
 const CUBE_FILE_MAX = 64 * 1024;
 /** First-pass node cap per (view, direction). */
 const FIRST_PASS_NODES = 10_000_000;
 /** Node cap per improvement chunk. */
-const CHUNK_NODES = 150_000_000;
+const CHUNK_NODES = 60_000_000;
 
 // ---------------------------------------------------------------- the wasm solver
 
@@ -66,12 +66,13 @@ function wasmSearch(cube: Cube, maxLength: number, nodes: number, first: boolean
 
 // ---------------------------------------------------------------- rotation views
 
-/** One whole-cube rotation: how each new face's grid reads the old facelets, and how each view move number maps back. */
+/** One whole-cube symmetry (rotation or reflection): how each new face's grid reads the old facelets, and how each view move number maps back. */
 interface View {
   fm: number[]; // new face g <- old face fm[g]
   inv: number[]; // old face -> new face letter index
-  rot: number[]; // quarter turns of each new face's grid
+  rot: number[]; // per-face grid op: quarter turns (rotations) or dihedral indices (reflections)
   invMove: number[]; // view move number -> original move number
+  dih: boolean; // true for reflections (grid op is a dihedral index)
 }
 
 /** The quarter-turn position mapping of grid r on face q. */
@@ -114,23 +115,66 @@ const ROTATIONS: [string, number[], number[]][] = [
   ['BLDFRU', [0, 3, 2, 2, 1, 0], [15, 16, 17, 12, 13, 14, 9, 10, 11, 6, 7, 8, 3, 4, 5, 0, 1, 2]],
 ];
 
+/** The twenty-four reflections as views: face map, per-face grid op (dihedral index 4-7), move map (all verified). */
+const MIRRORS: [string, number[], number[]][] = [
+  ['URBDLF', [6, 5, 5, 6, 5, 5], [2, 1, 0, 5, 4, 3, 17, 16, 15, 11, 10, 9, 14, 13, 12, 8, 7, 6]],
+  ['UFRDBL', [4, 5, 5, 7, 5, 5], [2, 1, 0, 8, 7, 6, 5, 4, 3, 11, 10, 9, 17, 16, 15, 14, 13, 12]],
+  ['ULFDRB', [5, 5, 5, 5, 5, 5], [2, 1, 0, 14, 13, 12, 8, 7, 6, 11, 10, 9, 5, 4, 3, 17, 16, 15]],
+  ['UBLDFR', [7, 5, 5, 4, 5, 5], [2, 1, 0, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]],
+  ['RUFLDB', [7, 7, 7, 7, 7, 4], [5, 4, 3, 2, 1, 0, 8, 7, 6, 14, 13, 12, 11, 10, 9, 17, 16, 15]],
+  ['RFDLBU', [5, 7, 7, 6, 4, 7], [17, 16, 15, 2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12]],
+  ['RDBLUF', [4, 7, 4, 4, 7, 7], [14, 13, 12, 2, 1, 0, 17, 16, 15, 5, 4, 3, 11, 10, 9, 8, 7, 6]],
+  ['RBULFD', [6, 4, 7, 5, 7, 7], [8, 7, 6, 2, 1, 0, 14, 13, 12, 17, 16, 15, 11, 10, 9, 5, 4, 3]],
+  ['FULBDR', [7, 6, 7, 7, 5, 4], [5, 4, 3, 17, 16, 15, 2, 1, 0, 14, 13, 12, 8, 7, 6, 11, 10, 9]],
+  ['FRUBLD', [6, 4, 6, 5, 7, 5], [8, 7, 6, 5, 4, 3, 2, 1, 0, 17, 16, 15, 14, 13, 12, 11, 10, 9]],
+  ['FDRBUL', [4, 5, 4, 4, 6, 7], [14, 13, 12, 8, 7, 6, 2, 1, 0, 5, 4, 3, 17, 16, 15, 11, 10, 9]],
+  ['FLDBRU', [5, 7, 5, 6, 4, 6], [17, 16, 15, 14, 13, 12, 2, 1, 0, 8, 7, 6, 5, 4, 3, 11, 10, 9]],
+  ['DRFULB', [6, 6, 6, 6, 6, 6], [11, 10, 9, 5, 4, 3, 8, 7, 6, 2, 1, 0, 14, 13, 12, 17, 16, 15]],
+  ['DFLUBR', [7, 6, 6, 4, 6, 6], [11, 10, 9, 17, 16, 15, 5, 4, 3, 2, 1, 0, 8, 7, 6, 14, 13, 12]],
+  ['DLBURF', [5, 6, 6, 5, 6, 6], [11, 10, 9, 14, 13, 12, 17, 16, 15, 2, 1, 0, 5, 4, 3, 8, 7, 6]],
+  ['DBRUFL', [4, 6, 6, 7, 6, 6], [11, 10, 9, 8, 7, 6, 14, 13, 12, 2, 1, 0, 17, 16, 15, 5, 4, 3]],
+  ['LUBRDF', [7, 4, 7, 7, 4, 4], [5, 4, 3, 11, 10, 9, 17, 16, 15, 14, 13, 12, 2, 1, 0, 8, 7, 6]],
+  ['LFURBD', [6, 4, 4, 5, 7, 4], [8, 7, 6, 11, 10, 9, 5, 4, 3, 17, 16, 15, 2, 1, 0, 14, 13, 12]],
+  ['LDFRUB', [4, 4, 4, 4, 4, 7], [14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 17, 16, 15]],
+  ['LBDRFU', [5, 7, 4, 6, 4, 4], [17, 16, 15, 11, 10, 9, 14, 13, 12, 8, 7, 6, 2, 1, 0, 5, 4, 3]],
+  ['BURFDL', [7, 5, 7, 7, 6, 4], [5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17, 16, 15, 2, 1, 0]],
+  ['BRDFLU', [5, 7, 6, 6, 4, 5], [17, 16, 15, 5, 4, 3, 11, 10, 9, 8, 7, 6, 14, 13, 12, 2, 1, 0]],
+  ['BDLFUR', [4, 6, 4, 4, 5, 7], [14, 13, 12, 17, 16, 15, 11, 10, 9, 5, 4, 3, 8, 7, 6, 2, 1, 0]],
+  ['BLUFRD', [6, 4, 5, 5, 7, 6], [8, 7, 6, 14, 13, 12, 11, 10, 9, 17, 16, 15, 5, 4, 3, 2, 1, 0]],
+];
+
+/** The eight dihedral grid ops (row, col) -> (row', col'). */
+const DIH: ((r: number, c: number) => [number, number])[] = [
+  (r, c) => [r, c], (r, c) => [c, 2 - r], (r, c) => [2 - r, 2 - c], (r, c) => [2 - c, r],
+  (r, c) => [c, r], (r, c) => [r, 2 - c], (r, c) => [2 - r, c], (r, c) => [2 - c, 2 - r],
+];
+/** Dihedral op k on face position q. */
+const gridDih = (k: number, q: number): number => { const [r, c] = DIH[k]((q / 3) | 0, q % 3); return r * 3 + c; };
+
 const indexOf = (f: string): number => FACES.indexOf(f);
-const views: View[] = ROTATIONS.map(([f, rot, mm]) => {
+const mkView = (f: string, rot: number[], mm: number[], dih: boolean): View => {
   const fm = [...f].map((x) => indexOf(x));
   const inv = new Array(6);
   for (let n = 0; n < 6; n++) inv[fm[n]] = n;
   const invMove = new Array(18);
   mm.forEach((M, m) => (invMove[M] = m));
-  return { fm, inv, rot, invMove };
-});
+  return { fm, inv, rot, invMove, dih };
+};
+// Interleaved: rotation i, then mirror i, so the sweep buys rotation and reflection tickets evenly.
+const views: View[] = [];
+for (let i = 0; i < ROTATIONS.length; i++) {
+  views.push(mkView(ROTATIONS[i][0], ROTATIONS[i][1], ROTATIONS[i][2], false));
+  views.push(mkView(MIRRORS[i][0], MIRRORS[i][1], MIRRORS[i][2], true));
+}
 
-/** The cube as seen through view v. */
+/** The cube as seen through view v (rotation or reflection). */
 function viewCube(v: View, c: Cube): Cube | null {
   const s = c.toFacelets();
   const out: string[] = new Array(54);
   for (let g = 0; g < 6; g++) {
     for (let q = 0; q < 9; q++) {
-      out[9 * g + q] = FACES[v.inv[indexOf(s[9 * v.fm[g] + gridq(v.rot[g], q)])]];
+      const old = 9 * v.fm[g] + (v.dih ? gridDih(v.rot[g], q) : gridq(v.rot[g], q));
+      out[9 * g + q] = FACES[v.inv[indexOf(s[old])]];
     }
   }
   return Cube.fromFacelets(out.join(''));
